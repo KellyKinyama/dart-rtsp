@@ -8,6 +8,9 @@ environment:
 
 # Add regular dependencies here.
 dependencies:
+  fvp: ^0.35.2
+  pure_dart_webrtc:
+    path: ../dart-webrtc
   # path: ^1.8.0
 
 dev_dependencies:

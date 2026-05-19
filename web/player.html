@@ -1,0 +1,39 @@
+<!-- web/player.html -->
+<!DOCTYPE html>
+<html>
+<body>
+<video id="v" autoplay playsinline controls></video>
+<script>
+const pc = new RTCPeerConnection();
+
+pc.ontrack = e => {
+  document.getElementById("v").srcObject = e.streams[0];
+};
+
+async function start() {
+  const ws = new WebSocket("ws://localhost:8080/ws");
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({type: "offer-request"}));
+  };
+
+  ws.onmessage = async (msg) => {
+    const data = JSON.parse(msg.data);
+
+    if (data.type === "offer") {
+      await pc.setRemoteDescription({type:"offer", sdp:data.sdp});
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+
+      ws.send(JSON.stringify({
+        type:"answer",
+        sdp:answer.sdp
+      }));
+    }
+  };
+}
+
+start();
+</script>
+</body>
+</html>
