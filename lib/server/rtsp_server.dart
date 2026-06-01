@@ -4,49 +4,49 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'annexb_reader.dart';
+import 'h264_source.dart';
 import 'rtp_packetizer.dart';
 import 'sdp_builder.dart';
 
-/// A minimal but functional RTSP 1.0 server that streams a single
-/// H.264 Annex-B file as one video track.
+/// A minimal but functional RTSP 1.0 server that streams a single H.264
+/// video track from an [H264Source] (file replay, native encoder, ...).
 ///
 /// Supports:
 ///   - OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER
 ///   - Transport: RTP/AVP/UDP (unicast) and RTP/AVP/TCP (interleaved)
 ///   - RFC 6184 H.264 single NAL and FU-A packetization
 class RtspServer {
-  final String videoFilePath;
+  final H264Source source;
   final InternetAddress address;
   final int port;
-  final int frameRate;
   final String sessionName;
   final int payloadType;
   final int clockRate;
 
-  late final Uint8List _sps;
-  late final Uint8List _pps;
-  late final List<_AccessUnit> _accessUnits;
-  late final String _sdp;
-
+  late String _sdp;
   ServerSocket? _server;
 
   RtspServer({
-    required this.videoFilePath,
+    required this.source,
     InternetAddress? address,
     this.port = 8554,
-    this.frameRate = 25,
     this.sessionName = 'dart-rtsp stream',
     this.payloadType = 96,
     this.clockRate = 90000,
   }) : address = address ?? InternetAddress.anyIPv4;
 
   Future<void> start() async {
-    _loadVideo();
+    await source.start();
+    _sdp = buildH264Sdp(
+      sessionName: sessionName,
+      payloadType: payloadType,
+      clockRate: clockRate,
+      sps: source.sps,
+      pps: source.pps,
+    );
     _server = await ServerSocket.bind(address, port);
     stdout.writeln(
-      'RTSP server listening on rtsp://'
-      '${address.address}:$port/stream',
+      'RTSP server listening on rtsp://${address.address}:$port/stream',
     );
     _server!.listen(_handleClient);
   }
@@ -54,96 +54,11 @@ class RtspServer {
   Future<void> stop() async {
     await _server?.close();
     _server = null;
+    await source.stop();
   }
 
-  // ---------- video loading ----------
-
-  void _loadVideo() {
-    final file = File(videoFilePath);
-    if (!file.existsSync()) {
-      throw FileSystemException('Video file not found', videoFilePath);
-    }
-    final reader = AnnexBReader(file.readAsBytesSync());
-    final nalus = reader.readAll();
-    if (nalus.isEmpty) {
-      throw StateError(
-        'No NAL units found in $videoFilePath. '
-        'File must be raw H.264 Annex-B.',
-      );
-    }
-
-    Uint8List? sps;
-    Uint8List? pps;
-    for (final n in nalus) {
-      final t = NaluType.of(n);
-      if (t == NaluType.sps) sps = n;
-      if (t == NaluType.pps) pps = n;
-      if (sps != null && pps != null) break;
-    }
-    if (sps == null || pps == null) {
-      throw StateError(
-        'Stream missing SPS/PPS. Encode with global headers '
-        '(e.g. ffmpeg -bsf:v h264_mp4toannexb or x264 with --repeat-headers).',
-      );
-    }
-    _sps = sps;
-    _pps = pps;
-
-    _accessUnits = _groupAccessUnits(nalus);
-    stdout.writeln(
-      'Loaded ${_accessUnits.length} access units '
-      '(${nalus.length} NALUs) from $videoFilePath',
-    );
-
-    _sdp = buildH264Sdp(
-      sessionName: sessionName,
-      payloadType: payloadType,
-      clockRate: clockRate,
-      sps: _sps,
-      pps: _pps,
-    );
-  }
-
-  /// Groups NALUs into access units (one displayable picture each).
-  /// Boundary heuristic: a new VCL NALU after a previous VCL NALU starts a new AU.
-  /// SPS/PPS/SEI/AUD attach to the next AU.
-  List<_AccessUnit> _groupAccessUnits(List<Uint8List> nalus) {
-    final units = <_AccessUnit>[];
-    var pending = <Uint8List>[];
-    var sawVcl = false;
-
-    bool isVcl(int t) => t >= 1 && t <= 5;
-
-    for (final n in nalus) {
-      final t = NaluType.of(n);
-      if (t == NaluType.aud) continue; // drop AUD
-      if (isVcl(t)) {
-        if (sawVcl) {
-          units.add(_AccessUnit(pending));
-          pending = <Uint8List>[];
-          sawVcl = false;
-        }
-        pending.add(n);
-        sawVcl = true;
-      } else {
-        pending.add(n);
-      }
-    }
-    if (pending.isNotEmpty) units.add(_AccessUnit(pending));
-    return units;
-  }
-
-  // ---------- client handling ----------
-
-  void _handleClient(Socket client) {
-    final session = _RtspSession(socket: client, server: this);
-    session.start();
-  }
-}
-
-class _AccessUnit {
-  final List<Uint8List> nalus;
-  _AccessUnit(this.nalus);
+  void _handleClient(Socket client) =>
+      _RtspSession(socket: client, server: this).start();
 }
 
 /// Per-connection RTSP session.
@@ -163,10 +78,11 @@ class _RtspSession {
   RawDatagramSocket? _rtpUdp;
   RawDatagramSocket? _rtcpUdp;
   RtpH264Packetizer? _packetizer;
-  Timer? _streamTimer;
+  StreamSubscription<AccessUnit>? _sub;
   bool _playing = false;
-  int _auIndex = 0;
+  int? _ptsEpochUs;
   final int _baseTimestamp = _rng.nextInt(0x7FFFFFFF);
+  int? _ssrcCache;
 
   _RtspSession({required this.socket, required this.server});
 
@@ -190,10 +106,7 @@ class _RtspSession {
     }
   }
 
-  /// Parses the next complete RTSP request from the rx buffer.
-  /// Skips any interleaved binary frames the client may send.
   _RtspRequest? _tryParseMessage() {
-    // Skip leading interleaved frames ($ <ch> <len:16> <data>).
     while (_rxBuffer.isNotEmpty && _rxBuffer[0] == 0x24) {
       if (_rxBuffer.length < 4) return null;
       final len = (_rxBuffer[2] << 8) | _rxBuffer[3];
@@ -202,7 +115,6 @@ class _RtspSession {
     }
     if (_rxBuffer.isEmpty) return null;
 
-    // Find header end \r\n\r\n.
     var headerEnd = -1;
     for (var i = 0; i + 3 < _rxBuffer.length; i++) {
       if (_rxBuffer[i] == 0x0D &&
@@ -264,8 +176,7 @@ class _RtspSession {
             cseq,
             headers: {
               'Public':
-                  'OPTIONS, DESCRIBE, SETUP, TEARDOWN, '
-                  'PLAY, PAUSE, GET_PARAMETER',
+                  'OPTIONS, DESCRIBE, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER',
             },
           ),
         );
@@ -294,8 +205,7 @@ class _RtspSession {
         _handlePlay(req, cseq);
         break;
       case 'PAUSE':
-        _streamTimer?.cancel();
-        _streamTimer = null;
+        _sub?.pause();
         _playing = false;
         _send(_response(200, 'OK', cseq, headers: {'Session': sessionId}));
         break;
@@ -347,7 +257,6 @@ class _RtspSession {
     _send(_response(200, 'OK', cseq, headers: headers));
   }
 
-  int? _ssrcCache;
   int _ssrc() => _ssrcCache ??= _RtspSession._rng.nextInt(0x7FFFFFFF);
 
   Future<_UdpPair?> _bindUdpPair() async {
@@ -375,12 +284,18 @@ class _RtspSession {
       _send(_response(455, 'Method Not Valid in This State', cseq));
       return;
     }
+    if (_sub != null) {
+      _sub!.resume();
+      _playing = true;
+      _send(_response(200, 'OK', cseq, headers: {'Session': sessionId}));
+      return;
+    }
+
     _packetizer = RtpH264Packetizer(
       payloadType: server.payloadType,
       ssrc: _ssrc(),
       initialSequenceNumber: _RtspSession._rng.nextInt(0xFFFF),
     );
-    _auIndex = 0;
     _playing = true;
 
     _send(
@@ -395,36 +310,37 @@ class _RtspSession {
         },
       ),
     );
-    _scheduleStream();
+
+    // Prime decoder with the most recent keyframe so playback starts fast.
+    final kf = server.source.latestKeyframe;
+    if (kf != null) _emit(kf);
+
+    // Ask the encoder for a fresh IDR (no-op for file sources).
+    server.source.requestKeyframe();
+
+    _sub = server.source.accessUnits.listen(
+      _emit,
+      onError: (e, _) => _close('source error: $e'),
+      onDone: () => _close('source done'),
+    );
   }
 
-  void _scheduleStream() {
-    final periodUs = (1000000 / server.frameRate).round();
-    _streamTimer?.cancel();
-    _streamTimer = Timer.periodic(Duration(microseconds: periodUs), (_) {
-      if (!_playing) return;
-      _sendNextAccessUnit();
-    });
-  }
-
-  void _sendNextAccessUnit() {
-    if (server._accessUnits.isEmpty) return;
-    final au = server._accessUnits[_auIndex % server._accessUnits.length];
+  void _emit(AccessUnit au) {
+    if (!_playing) return;
+    _ptsEpochUs ??= au.pts.inMicroseconds;
+    final relUs = au.pts.inMicroseconds - _ptsEpochUs!;
     final ts =
-        (_baseTimestamp + ((_auIndex * server.clockRate) ~/ server.frameRate)) &
-        0xFFFFFFFF;
-    _auIndex++;
+        (_baseTimestamp + (relUs * server.clockRate) ~/ 1000000) & 0xFFFFFFFF;
 
-    // For each NALU in the access unit, marker bit on the very last packet.
     for (var i = 0; i < au.nalus.length; i++) {
-      final isLastNalu = i == au.nalus.length - 1;
+      final isLast = i == au.nalus.length - 1;
       final pkts = _packetizer!.packetize(
         nalu: au.nalus[i],
         rtpTimestamp: ts,
-        marker: isLastNalu,
+        marker: isLast,
       );
-      for (final pkt in pkts) {
-        _sendRtp(pkt);
+      for (final p in pkts) {
+        _sendRtp(p);
       }
     }
   }
@@ -433,7 +349,6 @@ class _RtspSession {
     final t = transport;
     if (t == null) return;
     if (t.isTcp) {
-      // $ <channel> <length:16> <packet>
       final hdr = Uint8List(4);
       hdr[0] = 0x24;
       hdr[1] = t.rtpChannel;
@@ -474,10 +389,9 @@ class _RtspSession {
   }
 
   void _close(String reason) {
-    if (_streamTimer != null) {
-      _streamTimer!.cancel();
-      _streamTimer = null;
-    }
+    _playing = false;
+    _sub?.cancel();
+    _sub = null;
     _rtpUdp?.close();
     _rtcpUdp?.close();
     _rtpUdp = null;

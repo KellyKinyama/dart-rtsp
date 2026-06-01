@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:dart_rtsp/server/file_h264_source.dart';
 import 'package:dart_rtsp/server/rtsp_server.dart';
 
 /// Usage:
@@ -42,11 +43,8 @@ Future<void> main(List<String> args) async {
     return;
   }
 
-  final server = RtspServer(
-    videoFilePath: videoPath,
-    port: port,
-    frameRate: fps,
-  );
+  final source = FileH264Source(path: videoPath, frameRate: fps);
+  final server = RtspServer(source: source, port: port);
   await server.start();
 
   ProcessSignal.sigint.watch().listen((_) async {
