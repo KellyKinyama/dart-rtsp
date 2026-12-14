@@ -80,6 +80,7 @@ class _RtspSession {
   RtpH264Packetizer? _packetizer;
   StreamSubscription<AccessUnit>? _sub;
   bool _playing = false;
+  bool _closed = false;
   int? _ptsEpochUs;
   final int _baseTimestamp = _rng.nextInt(0x7FFFFFFF);
   int? _ssrcCache;
@@ -89,6 +90,9 @@ class _RtspSession {
   void start() {
     final peer = '${socket.remoteAddress.address}:${socket.remotePort}';
     stdout.writeln('[$sessionId] client connected from $peer');
+    // Write failures (peer reset) are reported on `done`; without a handler
+    // they surface as unhandled exceptions and kill the whole server.
+    socket.done.catchError((Object e) => _close('write error: $e'));
     socket.listen(
       _onData,
       onError: (e, _) => _close('error: $e'),
@@ -366,8 +370,13 @@ class _RtspSession {
   }
 
   void _send(String response) {
+    if (_closed) return;
     stdout.writeln('[$sessionId] << ${response.split('\r\n').first}');
-    socket.add(utf8.encode(response));
+    try {
+      socket.add(utf8.encode(response));
+    } catch (_) {
+      /* socket already closed */
+    }
   }
 
   String _response(
@@ -389,6 +398,8 @@ class _RtspSession {
   }
 
   void _close(String reason) {
+    if (_closed) return;
+    _closed = true;
     _playing = false;
     _sub?.cancel();
     _sub = null;
