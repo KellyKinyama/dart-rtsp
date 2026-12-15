@@ -152,7 +152,8 @@ Future<void> _handleViewer(
           break;
         }
       }
-      sub = hub.subscribe().listen((f) async {
+      var sendChain = Future<void>.value();
+      sub = hub.subscribe().listen((f) {
         final pkts = packetizeVp8Frame(
           frame: f.data,
           ssrc: ssrc,
@@ -161,9 +162,18 @@ Future<void> _handleViewer(
           payloadType: pt,
         );
         seq = (seq + pkts.length) & 0xffff;
-        for (final p in pkts) {
-          await tx.sender.send(p.rawData);
-        }
+        // Chain sends so packets reach SRTP in sequence order; interleaved
+        // frames make the SRTP sender think seq wrapped and bump its ROC,
+        // after which the browser rejects every packet.
+        sendChain = sendChain.then((_) async {
+          try {
+            for (final p in pkts) {
+              await tx.sender.send(p.rawData);
+            }
+          } catch (e) {
+            stderr.writeln('[webrtc] send on $port failed: $e');
+          }
+        });
         framesSent++;
         bytesSent += f.data.length;
         if (f.isKeyframe) keyframesSent++;
@@ -186,32 +196,37 @@ Future<void> _handleViewer(
     }
   };
 
-  ws.listen(
-    (raw) async {
-      try {
-        final msg = jsonDecode(raw as String) as Map<String, dynamic>;
-        switch (msg['type']) {
-          case 'answer':
-            await pc.setRemoteDescription(
-              RTCSessionDescription(RTCSdpType.answer, msg['sdp'] as String),
-            );
-            break;
-          case 'candidate':
-            final cand = msg['candidate'];
-            if (cand == null) break;
-            await pc.addIceCandidate(
-              RTCIceCandidate(
-                candidate: cand as String,
-                sdpMid: msg['sdpMid'] as String?,
-                sdpMLineIndex: msg['sdpMLineIndex'] as int?,
-              ),
-            );
-            break;
-        }
-      } catch (e, st) {
-        stderr.writeln('[webrtc] WS error: $e\n$st');
+  // Process signalling messages strictly in order: browser ICE candidates
+  // can arrive while setRemoteDescription(answer) is still in flight.
+  var pending = Future<void>.value();
+  Future<void> handle(Object? raw) async {
+    try {
+      final msg = jsonDecode(raw as String) as Map<String, dynamic>;
+      switch (msg['type']) {
+        case 'answer':
+          await pc.setRemoteDescription(
+            RTCSessionDescription(RTCSdpType.answer, msg['sdp'] as String),
+          );
+          break;
+        case 'candidate':
+          final cand = msg['candidate'];
+          if (cand == null) break;
+          await pc.addIceCandidate(
+            RTCIceCandidate(
+              candidate: cand as String,
+              sdpMid: msg['sdpMid'] as String?,
+              sdpMLineIndex: msg['sdpMLineIndex'] as int?,
+            ),
+          );
+          break;
       }
-    },
+    } catch (e, st) {
+      stderr.writeln('[webrtc] WS error: $e\n$st');
+    }
+  }
+
+  ws.listen(
+    (raw) => pending = pending.then((_) => handle(raw)),
     onDone: () async {
       sub?.cancel();
       pc.close();

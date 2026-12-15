@@ -10,6 +10,13 @@ environment:
 dependencies:
   pure_dart_webrtc:
     path: ../dart-webrtc
+  # Webcam capture (Media Foundation / V4L2 / Camera2) + Windows H.264
+  # encoder, used by lib/server/usermedia_*.dart.
+  dart_usermedia:
+    path: ../dart-usermedia
+  # Pure-Dart VP8 encoder for the webcam VP8 source.
+  media_codecs:
+    path: ../media-codecs
   # path: ^1.8.0
 
 dev_dependencies:

@@ -300,10 +300,15 @@ class _RtspSession {
 
   FrameSource? _source;
   StreamSubscription<EncodedFrame>? _frameSub;
+  bool _closed = false;
 
-  String get _peer => '${socket.remoteAddress.address}:${socket.remotePort}';
+  // Captured up front: remoteAddress throws once the socket is closed, and
+  // _cleanup logs after TEARDOWN has already closed it.
+  late final String _peer =
+      '${socket.remoteAddress.address}:${socket.remotePort}';
 
   void run() {
+    _peer; // resolve while the socket is open
     stdout.writeln('[rtsp] client connected: $_peer');
     socket.listen(
       _onData,
@@ -317,6 +322,10 @@ class _RtspSession {
   }
 
   Future<void> _cleanup() async {
+    // Reached from TEARDOWN, socket onDone/onError and frame errors; only
+    // the first call may release the source.
+    if (_closed) return;
+    _closed = true;
     stdout.writeln('[rtsp] client gone: $_peer');
     await _frameSub?.cancel();
     _frameSub = null;
