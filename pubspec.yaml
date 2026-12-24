@@ -9,14 +9,20 @@ environment:
 # Add regular dependencies here.
 dependencies:
   pure_dart_webrtc:
-    path: ../dart-webrtc
+    git:
+      url: https://github.com/KellyKinyama/dart-webrtc.git
+      ref: dcdcddb2fc58da82cc90fd9c3cd6487a4be76d4d
   # Webcam capture (Media Foundation / V4L2 / Camera2) + Windows H.264
   # encoder, used by lib/server/usermedia_*.dart.
   dart_usermedia:
-    path: ../dart-usermedia
+    git:
+      url: https://github.com/KellyKinyama/dart-usermedia.git
+      ref: 0785bcd860bdb07cced4d6fba0a4586670a750f5
   # Pure-Dart VP8 encoder for the webcam VP8 source.
   media_codecs:
-    path: ../media-codecs
+    git:
+      url: https://github.com/kellykinyama12-maker/media-codecs.git
+      ref: 409a73a8195f7583aedda2dbda946e8aa4fe64c0
   # path: ^1.8.0
 
 dev_dependencies:

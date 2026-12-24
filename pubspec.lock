@@ -188,9 +188,11 @@ packages:
   dart_usermedia:
     dependency: "direct main"
     description:
-      path: "../dart-usermedia"
-      relative: true
-    source: path
+      path: "."
+      ref: "0785bcd860bdb07cced4d6fba0a4586670a750f5"
+      resolved-ref: "0785bcd860bdb07cced4d6fba0a4586670a750f5"
+      url: "https://github.com/KellyKinyama/dart-usermedia.git"
+    source: git
     version: "1.0.0"
   dotenv:
     dependency: transitive
@@ -429,9 +431,11 @@ packages:
   media_codecs:
     dependency: "direct main"
     description:
-      path: "../media-codecs"
-      relative: true
-    source: path
+      path: "."
+      ref: "409a73a8195f7583aedda2dbda946e8aa4fe64c0"
+      resolved-ref: "409a73a8195f7583aedda2dbda946e8aa4fe64c0"
+      url: "https://github.com/kellykinyama12-maker/media-codecs.git"
+    source: git
     version: "0.1.0"
   meta:
     dependency: transitive
@@ -596,9 +600,11 @@ packages:
   pure_dart_webrtc:
     dependency: "direct main"
     description:
-      path: "../dart-webrtc"
-      relative: true
-    source: path
+      path: "."
+      ref: dcdcddb2fc58da82cc90fd9c3cd6487a4be76d4d
+      resolved-ref: dcdcddb2fc58da82cc90fd9c3cd6487a4be76d4d
+      url: "https://github.com/KellyKinyama/dart-webrtc.git"
+    source: git
     version: "1.1.0"
   quiver:
     dependency: transitive
