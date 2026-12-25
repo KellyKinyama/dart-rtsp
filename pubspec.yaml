@@ -17,7 +17,7 @@ dependencies:
   dart_usermedia:
     git:
       url: https://github.com/KellyKinyama/dart-usermedia.git
-      ref: ab231b1047d777173d81a5f66924689eb657c32f
+      ref: b7304c8c9341218e397c9ef3c62ab275084794d8
   # Pure-Dart VP8 encoder for the webcam VP8 source.
   media_codecs:
     git:
