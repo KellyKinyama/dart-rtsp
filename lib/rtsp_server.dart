@@ -220,6 +220,10 @@ Uint8List vp8Payload({required bool isFirst, required Uint8List chunk}) {
 
 typedef FrameSourceFactory = FrameSource Function();
 
+class _BindCancelled extends StateError {
+  _BindCancelled() : super('RTSP server closed while binding');
+}
+
 class RtspServer {
   RtspServer({
     required this.frameSourceFactory,
@@ -239,11 +243,36 @@ class RtspServer {
   final String userAgent;
 
   ServerSocket? _serverSocket;
+  final _sessions = <_RtspSession>{};
+  Future<void>? _binding;
+  Future<void>? _closeFuture;
+  bool _closing = false;
 
-  Future<void> bind(InternetAddress address, int port) async {
-    _serverSocket = await ServerSocket.bind(address, port, shared: false);
+  int? get boundPort => _serverSocket?.port;
+
+  Future<void> bind(InternetAddress address, int port) {
+    if (_serverSocket != null || _binding != null || _closing) {
+      throw StateError('RTSP server is already running or closing');
+    }
+    final binding = _bindOnce(address, port);
+    _binding = binding;
+    binding.then<void>((_) {
+      if (identical(_binding, binding)) _binding = null;
+    }, onError: (Object _, StackTrace __) {
+      if (identical(_binding, binding)) _binding = null;
+    });
+    return binding;
+  }
+
+  Future<void> _bindOnce(InternetAddress address, int port) async {
+    final socket = await ServerSocket.bind(address, port, shared: false);
+    if (_closing) {
+      await socket.close();
+      throw _BindCancelled();
+    }
+    _serverSocket = socket;
     stdout.writeln(
-      '[rtsp] listening on rtsp://${address.address}:$port$streamPath',
+      '[rtsp] listening on rtsp://${address.address}:${_serverSocket!.port}$streamPath',
     );
     _serverSocket!.listen(
       _onClient,
@@ -253,19 +282,47 @@ class RtspServer {
     );
   }
 
-  Future<void> close() async {
-    await _serverSocket?.close();
+  Future<void> close() {
+    if (_closeFuture != null) return _closeFuture!;
+    _closing = true;
+    final closing = _closeOnce();
+    _closeFuture = closing;
+    closing.then<void>((_) {
+      _closing = false;
+      _closeFuture = null;
+    }, onError: (Object _, StackTrace __) {
+      // Do not reopen a server whose sessions may not have shut down.
+    });
+    return closing;
+  }
+
+  Future<void> _closeOnce() async {
+    try {
+      await _binding;
+    } on _BindCancelled {
+      // close() cancelled a pending bind and its socket is already closed.
+    }
+    final server = _serverSocket;
     _serverSocket = null;
+    await server?.close();
+    await Future.wait(_sessions.toList().map((session) => session.close()));
   }
 
   void _onClient(Socket socket) {
-    final session = _RtspSession(
+    if (_closing) {
+      socket.destroy();
+      return;
+    }
+    late final _RtspSession session;
+    session = _RtspSession(
       socket: socket,
       streamPath: streamPath,
       payloadType: payloadType,
       frameSourceFactory: frameSourceFactory,
       userAgent: userAgent,
+      onClosed: () => _sessions.remove(session),
     );
+    _sessions.add(session);
     session.run();
   }
 }
@@ -277,6 +334,7 @@ class _RtspSession {
     required this.payloadType,
     required this.frameSourceFactory,
     required this.userAgent,
+    required this.onClosed,
   });
 
   final Socket socket;
@@ -284,6 +342,7 @@ class _RtspSession {
   final int payloadType;
   final FrameSourceFactory frameSourceFactory;
   final String userAgent;
+  final void Function() onClosed;
 
   final BytesBuilder _rx = BytesBuilder(copy: false);
   final String sessionId = Random()
@@ -301,6 +360,9 @@ class _RtspSession {
   FrameSource? _source;
   StreamSubscription<EncodedFrame>? _frameSub;
   bool _closed = false;
+  bool _playStarting = false;
+  Future<void>? _closing;
+  final _pendingOperations = <Future<void>>{};
 
   // Captured up front: remoteAddress throws once the socket is closed, and
   // _cleanup logs after TEARDOWN has already closed it.
@@ -321,19 +383,44 @@ class _RtspSession {
     );
   }
 
-  Future<void> _cleanup() async {
-    // Reached from TEARDOWN, socket onDone/onError and frame errors; only
-    // the first call may release the source.
-    if (_closed) return;
+  Future<void> close() => _cleanup();
+
+  Future<void> _cleanup() => _closing ??= _cleanupOnce();
+
+  Future<void> _cleanupOnce() async {
     _closed = true;
     stdout.writeln('[rtsp] client gone: $_peer');
-    await _frameSub?.cancel();
-    _frameSub = null;
-    await _source?.stop();
-    _source = null;
     try {
-      await socket.close();
-    } catch (_) {}
+      try {
+        await Future.wait(_pendingOperations.toList());
+      } finally {
+        try {
+          await _frameSub?.cancel();
+        } finally {
+          _frameSub = null;
+          await _source?.stop();
+          _source = null;
+        }
+      }
+    } finally {
+      socket.destroy();
+      onClosed();
+    }
+  }
+
+  void _track(Future<void> operation) {
+    late final Future<void> tracked;
+    tracked = operation.then(
+      (_) {
+        _pendingOperations.remove(tracked);
+      },
+      onError: (Object error, StackTrace stack) {
+        _pendingOperations.remove(tracked);
+        stderr.writeln('[rtsp] $_peer request failed: $error\n$stack');
+        _cleanup();
+      },
+    );
+    _pendingOperations.add(tracked);
   }
 
   void _onData(Uint8List data) {
@@ -438,13 +525,13 @@ class _RtspSession {
         );
         break;
       case 'DESCRIBE':
-        _handleDescribe(cseq, uri);
+        _track(_handleDescribe(cseq, uri));
         break;
       case 'SETUP':
         _handleSetup(cseq, headers);
         break;
       case 'PLAY':
-        _handlePlay(cseq);
+        _track(_handlePlay(cseq));
         break;
       case 'PAUSE':
         _frameSub?.pause();
@@ -487,6 +574,7 @@ class _RtspSession {
       await probe.start();
     } catch (e) {
       await probe.stop();
+      if (_closed) return;
       _respond(
         cseq,
         500,
@@ -495,6 +583,10 @@ class _RtspSession {
         body: 'frame source open failed: $e\r\n',
         contentType: 'text/plain',
       );
+      return;
+    }
+    if (_closed) {
+      await probe.stop();
       return;
     }
     final encName = probe.sdpEncodingName;
@@ -577,10 +669,25 @@ class _RtspSession {
       );
       return;
     }
+    if (_playStarting) {
+      _respond(cseq, 455, 'Method Not Valid In This State', method: 'PLAY');
+      return;
+    }
+    _playStarting = true;
+    try {
+      await _startPlayback(cseq);
+    } finally {
+      _playStarting = false;
+    }
+  }
+
+  Future<void> _startPlayback(String cseq) async {
     final src = frameSourceFactory();
     try {
       await src.start();
     } catch (e) {
+      await src.stop();
+      if (_closed) return;
       _respond(
         cseq,
         500,
@@ -589,6 +696,10 @@ class _RtspSession {
         body: 'frame source open failed: $e\r\n',
         contentType: 'text/plain',
       );
+      return;
+    }
+    if (_closed) {
+      await src.stop();
       return;
     }
     _source = src;

@@ -72,8 +72,16 @@ class CapturedFrame {
   final bool keyframe;
 }
 
+/// The capture operations needed by a shared camera source.
+abstract interface class CameraCapture {
+  Stream<CapturedFrame> get frames;
+  String get deviceLabel;
+  void requestKeyframe();
+  Future<void> stop();
+}
+
 /// A running capture isolate. Encoded frames arrive on [frames].
-class UserMediaCapture {
+class UserMediaCapture implements CameraCapture {
   UserMediaCapture._(this._isolate, this._recv, this.frames);
 
   final Isolate _isolate;
@@ -81,9 +89,11 @@ class UserMediaCapture {
   SendPort? _control;
 
   /// Broadcast stream of encoded frames; errors if capture fails.
+  @override
   final Stream<CapturedFrame> frames;
 
   /// Camera label and the actual encoded size.
+  @override
   late final String deviceLabel;
   late final int width;
   late final int height;
@@ -141,9 +151,11 @@ class UserMediaCapture {
 
   /// Asks the encoder for a keyframe as soon as possible (VP8 only; the
   /// Media Foundation H.264 encoder has no force-IDR control here).
+  @override
   void requestKeyframe() => _control?.send('keyframe');
 
   /// Releases the camera and stops the isolate.
+  @override
   Future<void> stop() async {
     _control?.send('stop');
     // Let the isolate close the camera between frames.

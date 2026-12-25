@@ -28,7 +28,8 @@ class UserMediaVp8Camera {
     this.speed = 2,
     this.libraryPath,
     this.idleTimeout = const Duration(seconds: 5),
-  });
+    Future<CameraCapture> Function(CaptureConfig)? startCapture,
+  }) : _startCapture = startCapture ?? UserMediaCapture.start;
 
   /// Requested capture size; encoded size is cropped to multiples of 16.
   final int width;
@@ -49,10 +50,17 @@ class UserMediaVp8Camera {
   /// How long the camera stays open after the last session ends (covers the
   /// gap between a client's DESCRIBE probe and its PLAY).
   final Duration idleTimeout;
+  final Future<CameraCapture> Function(CaptureConfig) _startCapture;
 
   int _refs = 0;
-  Future<UserMediaCapture>? _starting;
-  UserMediaCapture? _capture;
+  Future<CameraCapture>? _starting;
+  CameraCapture? _capture;
+  StreamSubscription<CapturedFrame>? _captureErrors;
+  Future<void>? _shuttingDown;
+  Future<void>? _closeFuture;
+  Object? _shutdownError;
+  StackTrace? _shutdownStack;
+  bool _closed = false;
   Timer? _idle;
 
   /// Camera label once capture has started.
@@ -61,54 +69,108 @@ class UserMediaVp8Camera {
   /// [FrameSourceFactory] for [RtspServer].
   FrameSource newSource() => _Vp8Session(this);
 
-  /// Stops capture immediately.
-  Future<void> close() async {
+  /// Stops capture, waiting for any in-flight startup. A closed camera cannot
+  /// be reopened.
+  Future<void> close() {
+    if (_closeFuture != null) return _closeFuture!;
+    if (_shutdownError != null) {
+      return Future.error(_shutdownError!, _shutdownStack);
+    }
+    _closed = true;
     _idle?.cancel();
     _refs = 0;
-    await _shutdown();
+    return _closeFuture = _shutdown();
   }
 
-  Future<UserMediaCapture> _acquire() async {
+  Future<CameraCapture> _acquire() async {
+    if (_closed) throw StateError('Camera is closed');
     _refs++;
     _idle?.cancel();
-    final starting = _starting ??= UserMediaCapture.start(CaptureConfig(
-      codec: CaptureCodec.vp8,
-      width: width,
-      height: height,
-      fps: fps,
-      bitrate: bitrate,
-      keyframeInterval: keyframeInterval,
-      vp8Speed: speed,
-      libraryPath: libraryPath,
-    )).then((c) {
-      _capture = c;
-      // A dead capture must not be reused by the next session.
-      c.frames.listen(null, onError: (Object _) => _shutdown());
-      return c;
-    });
+    Future<CameraCapture>? starting;
     try {
-      return await starting;
+      final shuttingDown = _shuttingDown;
+      if (shuttingDown != null) await shuttingDown;
+      if (_closed) throw StateError('Camera is closed');
+      starting = _starting ??=
+          _startCapture(
+            CaptureConfig(
+              codec: CaptureCodec.vp8,
+              width: width,
+              height: height,
+              fps: fps,
+              bitrate: bitrate,
+              keyframeInterval: keyframeInterval,
+              vp8Speed: speed,
+              libraryPath: libraryPath,
+            ),
+          ).then((c) {
+            _capture = c;
+            // A dead capture must not be reused by the next session.
+            _captureErrors = c.frames.listen(
+              null,
+              onError: (Object _) {
+                if (identical(_capture, c)) unawaited(_shutdown());
+              },
+            );
+            return c;
+          });
+      final capture = await starting;
+      if (_closed) throw StateError('Camera is closed');
+      return capture;
     } catch (_) {
-      _refs--;
-      if (identical(_starting, starting)) _starting = null;
+      if (_refs > 0) _refs--;
+      if (starting != null &&
+          identical(_starting, starting) &&
+          _shuttingDown == null) {
+        _starting = null;
+      }
       rethrow;
     }
   }
 
   void _release() {
     if (_refs > 0) _refs--;
-    if (_refs > 0) return;
+    if (_refs > 0 || _closed) return;
     _idle?.cancel();
     _idle = Timer(idleTimeout, () {
-      if (_refs == 0) _shutdown();
+      if (_refs == 0 && !_closed) unawaited(_shutdown());
     });
   }
 
-  Future<void> _shutdown() async {
-    final c = _capture;
-    _capture = null;
-    _starting = null;
-    await c?.stop();
+  Future<void> _shutdown() {
+    if (_shuttingDown != null) return _shuttingDown!;
+    final shutdown = _shutdownOnce();
+    _shuttingDown = shutdown;
+    shutdown.then<void>(
+      (_) {
+        if (identical(_shuttingDown, shutdown)) _shuttingDown = null;
+      },
+      onError: (Object error, StackTrace stack) {
+        _closed = true;
+        _shutdownError = error;
+        _shutdownStack = stack;
+        if (identical(_shuttingDown, shutdown)) _shuttingDown = null;
+      },
+    );
+    return shutdown;
+  }
+
+  Future<void> _shutdownOnce() async {
+    try {
+      final starting = _starting;
+      if (starting != null) await starting;
+    } finally {
+      final capture = _capture;
+      final errors = _captureErrors;
+      _capture = null;
+      _captureErrors = null;
+      _starting = null;
+      try {
+        await errors?.cancel();
+      } finally {
+        await capture?.stop();
+      }
+    }
   }
 }
 
@@ -116,7 +178,10 @@ class _Vp8Session implements FrameSource {
   _Vp8Session(this._camera);
 
   final UserMediaVp8Camera _camera;
-  UserMediaCapture? _capture;
+  CameraCapture? _capture;
+  Future<void>? _starting;
+  Future<void>? _stopping;
+  bool _stopped = false;
 
   @override
   String get sdpEncodingName => 'VP8';
@@ -131,12 +196,31 @@ class _Vp8Session implements FrameSource {
   int get rtpTickPerFrame => 90000 ~/ _camera.fps;
 
   @override
-  Future<void> start() async {
-    _capture ??= await _camera._acquire();
+  Future<void> start() {
+    if (_stopped) return Future.error(StateError('Camera source is stopped'));
+    return _starting ??= _startOnce();
+  }
+
+  Future<void> _startOnce() async {
+    final capture = await _camera._acquire();
+    if (_stopped) {
+      _camera._release();
+      throw StateError('Camera source stopped during startup');
+    }
+    _capture = capture;
   }
 
   @override
-  Future<void> stop() async {
+  Future<void> stop() => _stopping ??= _stopOnce();
+
+  Future<void> _stopOnce() async {
+    _stopped = true;
+    try {
+      await _starting;
+    } catch (_) {
+      // The caller of start() receives the startup error.
+      return;
+    }
     if (_capture == null) return;
     _capture = null;
     _camera._release();
