@@ -188,11 +188,9 @@ packages:
   dart_usermedia:
     dependency: "direct main"
     description:
-      path: "."
-      ref: "0785bcd860bdb07cced4d6fba0a4586670a750f5"
-      resolved-ref: "0785bcd860bdb07cced4d6fba0a4586670a750f5"
-      url: "https://github.com/KellyKinyama/dart-usermedia.git"
-    source: git
+      path: "../dart-usermedia"
+      relative: true
+    source: path
     version: "1.0.0"
   dotenv:
     dependency: transitive

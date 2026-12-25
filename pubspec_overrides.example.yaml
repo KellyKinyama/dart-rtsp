@@ -1,0 +1,3 @@
+dependency_overrides:
+  dart_usermedia:
+    path: ../dart-usermedia

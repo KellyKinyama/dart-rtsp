@@ -80,88 +80,187 @@ abstract interface class CameraCapture {
   Future<void> stop();
 }
 
+/// Capture cleanup could not be confirmed; callers must not reuse the camera.
+class CaptureCleanupException extends StateError {
+  CaptureCleanupException(super.message);
+}
+
 /// A running capture isolate. Encoded frames arrive on [frames].
 class UserMediaCapture implements CameraCapture {
-  UserMediaCapture._(this._isolate, this._recv, this.frames);
+  UserMediaCapture._(this._worker, this.deviceLabel, this.width, this.height);
 
-  final Isolate _isolate;
-  final ReceivePort _recv;
-  SendPort? _control;
+  final _CaptureWorker _worker;
 
   /// Broadcast stream of encoded frames; errors if capture fails.
   @override
-  final Stream<CapturedFrame> frames;
+  Stream<CapturedFrame> get frames => _worker.frames;
 
   /// Camera label and the actual encoded size.
   @override
-  late final String deviceLabel;
-  late final int width;
-  late final int height;
+  final String deviceLabel;
+  final int width;
+  final int height;
 
   /// Spawns the isolate and waits until the camera and encoder are open.
   static Future<UserMediaCapture> start(CaptureConfig config) async {
     final lib = config.libraryPath ?? await findUserMediaLibrary();
-    final recv = ReceivePort();
-    final ctrl = StreamController<CapturedFrame>.broadcast();
-    final ready = Completer<(String, int, int, SendPort)>();
-
-    SendPort? control;
-    recv.listen((m) {
-      switch (m) {
-        case SendPort p:
-          control = p;
-        case ('ready', String label, int w, int h):
-          if (!ready.isCompleted) ready.complete((label, w, h, control!));
-        case ('frame', TransferableTypedData d, int pts, bool key):
-          if (!ctrl.isClosed) {
-            ctrl.add(CapturedFrame(d.materialize().asUint8List(), pts, key));
-          }
-        case ('fatal', String msg):
-          final err = StateError('webcam capture: $msg');
-          if (!ready.isCompleted) ready.completeError(err);
-          if (!ctrl.isClosed) ctrl.addError(err);
-        case [Object? error, Object? _]:
-          // Uncaught isolate error (onError delivers [error, stack]).
-          final err = StateError('webcam capture crashed: $error');
-          if (!ready.isCompleted) ready.completeError(err);
-          if (!ctrl.isClosed) ctrl.addError(err);
-      }
-    });
-
-    final isolate = await Isolate.spawn(
+    return _start(
+      config,
+      lib,
       _captureMain,
-      (recv.sendPort, config, lib),
-      onError: recv.sendPort,
+      const Duration(seconds: 20),
+      const Duration(seconds: 5),
     );
+  }
+
+  /// Exercises the isolate protocol without opening a native device.
+  static Future<UserMediaCapture> startForTesting(
+    CaptureConfig config,
+    void Function((SendPort, CaptureConfig, String?)) entrypoint, {
+    Duration startupTimeout = const Duration(seconds: 2),
+    Duration shutdownTimeout = const Duration(seconds: 2),
+  }) => _start(
+        config,
+        config.libraryPath,
+        entrypoint,
+        startupTimeout,
+        shutdownTimeout,
+      );
+
+  static Future<UserMediaCapture> _start(
+    CaptureConfig config,
+    String? lib,
+    void Function((SendPort, CaptureConfig, String?)) entrypoint,
+    Duration startupTimeout,
+    Duration shutdownTimeout,
+  ) async {
+    final worker = _CaptureWorker(shutdownTimeout);
     try {
-      final (label, w, h, port) =
-          await ready.future.timeout(const Duration(seconds: 20));
-      return UserMediaCapture._(isolate, recv, ctrl.stream)
-        .._control = port
-        ..deviceLabel = label
-        ..width = w
-        ..height = h;
-    } catch (_) {
-      isolate.kill(priority: Isolate.immediate);
-      recv.close();
-      await ctrl.close();
-      rethrow;
+      await worker.spawn(entrypoint, config, lib);
+      final (label, width, height) = await worker.ready.timeout(startupTimeout);
+      return UserMediaCapture._(worker, label, width, height);
+    } catch (error, stack) {
+      try {
+        await worker.stop();
+      } catch (cleanupError, cleanupStack) {
+        Error.throwWithStackTrace(
+          CaptureCleanupException(
+            'Capture startup failed: $error; cleanup failed: $cleanupError',
+          ),
+          cleanupStack,
+        );
+      }
+      Error.throwWithStackTrace(error, stack);
     }
   }
 
-  /// Asks the encoder for a keyframe as soon as possible (VP8 only; the
-  /// Media Foundation H.264 encoder has no force-IDR control here).
+  /// Asks the encoder for a keyframe as soon as possible (VP8 only).
   @override
+  void requestKeyframe() => _worker.requestKeyframe();
+
+  /// Stops only after the capture isolate confirms its cleanup completed.
+  @override
+  Future<void> stop() => _worker.stop();
+}
+
+class _CaptureWorker {
+  _CaptureWorker(this._shutdownTimeout) {
+    // Startup can fail before the isolate spawn future completes.
+    _ready.future.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    _recv.listen((m) {
+      switch (m) {
+        case SendPort p:
+          _control = p;
+          if (_stopRequested) p.send('stop');
+        case ('ready', String label, int w, int h):
+          if (!_ready.isCompleted) {
+            if (_control == null) {
+              _ready.completeError(StateError('Capture control port missing'));
+            } else {
+              _ready.complete((label, w, h));
+            }
+          }
+        case ('frame', TransferableTypedData d, int pts, bool key):
+          if (!_frames.isClosed) {
+            _frames.add(CapturedFrame(d.materialize().asUint8List(), pts, key));
+          }
+        case ('fatal', String msg):
+          _reportError(StateError('webcam capture: $msg'));
+        case [Object? error, Object? _]:
+          _reportError(StateError('webcam capture crashed: $error'));
+        case 'stopped':
+          if (!_cleanup.isCompleted) _cleanup.complete(null);
+        case null:
+          if (!_cleanup.isCompleted) {
+            const message =
+                'Capture isolate exited without cleanup confirmation';
+            _cleanup.complete(message);
+            _reportError(CaptureCleanupException(message));
+          } else if (!_stopRequested) {
+            _reportError(StateError('Capture isolate stopped unexpectedly'));
+          }
+      }
+    });
+  }
+
+  final Duration _shutdownTimeout;
+  final _recv = ReceivePort();
+  final _frames = StreamController<CapturedFrame>.broadcast();
+  final _ready = Completer<(String, int, int)>();
+  final _cleanup = Completer<String?>();
+  Isolate? _isolate;
+  SendPort? _control;
+  Future<void>? _stopping;
+  bool _stopRequested = false;
+  bool _reportedError = false;
+
+  Stream<CapturedFrame> get frames => _frames.stream;
+  Future<(String, int, int)> get ready => _ready.future;
+
+  Future<void> spawn(
+    void Function((SendPort, CaptureConfig, String?)) entrypoint,
+    CaptureConfig config,
+    String? lib,
+  ) async {
+    _isolate = await Isolate.spawn(
+      entrypoint,
+      (_recv.sendPort, config, lib),
+      onError: _recv.sendPort,
+      onExit: _recv.sendPort,
+      errorsAreFatal: true,
+    );
+  }
+
+  void _reportError(Object error) {
+    if (_reportedError) return;
+    _reportedError = true;
+    if (!_ready.isCompleted) {
+      _ready.completeError(error);
+    } else if (!_stopRequested && !_frames.isClosed) {
+      _frames.addError(error);
+    }
+  }
+
   void requestKeyframe() => _control?.send('keyframe');
 
-  /// Releases the camera and stops the isolate.
-  @override
-  Future<void> stop() async {
-    _control?.send('stop');
-    // Let the isolate close the camera between frames.
-    await Future<void>.delayed(const Duration(milliseconds: 150));
-    _isolate.kill(priority: Isolate.immediate);
-    _recv.close();
+  Future<void> stop() => _stopping ??= _stopOnce();
+
+  Future<void> _stopOnce() async {
+    _stopRequested = true;
+    final isolate = _isolate;
+    try {
+      if (isolate == null) return;
+      _control?.send('stop');
+      final failure = await _cleanup.future.timeout(
+        _shutdownTimeout,
+        onTimeout: () => 'Capture cleanup timed out',
+      );
+      if (failure != null) throw CaptureCleanupException(failure);
+    } finally {
+      isolate?.kill(priority: Isolate.immediate);
+      _recv.close();
+      unawaited(_frames.close());
+    }
   }
 }
 
@@ -202,12 +301,28 @@ void _captureMain((SendPort, CaptureConfig, String?) args) {
 
   var running = true;
   var forceKey = false;
+  var cleanupConfirmed = true;
   control.listen((m) {
     if (m == 'stop') running = false;
     if (m == 'keyframe') forceKey = true;
   });
 
   um.VideoTrack? track;
+  _Encoder? encoder;
+
+  void shutdown({bool confirm = true}) {
+    try {
+      try {
+        encoder?.close();
+      } finally {
+        track?.close();
+      }
+      if (confirm) out.send('stopped');
+    } finally {
+      control.close();
+    }
+  }
+
   try {
     // Loading by full path first makes dart_usermedia's later lookup by bare
     // file name resolve to the already-loaded module.
@@ -227,13 +342,9 @@ void _captureMain((SendPort, CaptureConfig, String?) args) {
         .single;
     final reader = track.newReader();
     final clock = Stopwatch()..start();
-    _Encoder? encoder;
-
     void loop() {
       if (!running) {
-        encoder?.close();
-        track?.close();
-        control.close();
+        shutdown(confirm: cleanupConfirmed);
         return;
       }
       try {
@@ -263,6 +374,7 @@ void _captureMain((SendPort, CaptureConfig, String?) args) {
           release();
         }
       } catch (e) {
+        if (e is um.MediaCleanupException) cleanupConfirmed = false;
         out.send(('fatal', '$e'));
         running = false;
       }
@@ -272,9 +384,8 @@ void _captureMain((SendPort, CaptureConfig, String?) args) {
 
     loop();
   } catch (e) {
-    track?.close();
     out.send(('fatal', '$e'));
-    control.close();
+    shutdown(confirm: e is! um.MediaCleanupException);
   }
 }
 

@@ -117,8 +117,13 @@ class UserMediaVp8Camera {
       final capture = await starting;
       if (_closed) throw StateError('Camera is closed');
       return capture;
-    } catch (_) {
+    } catch (error, stack) {
       if (_refs > 0) _refs--;
+      if (error is CaptureCleanupException) {
+        _closed = true;
+        _shutdownError = error;
+        _shutdownStack = stack;
+      }
       if (starting != null &&
           identical(_starting, starting) &&
           _shuttingDown == null) {
