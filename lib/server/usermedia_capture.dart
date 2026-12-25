@@ -151,9 +151,9 @@ class UserMediaCapture implements CameraCapture {
     try {
       await worker.spawn(entrypoint, config, lib);
       final (label, width, height) = await _withCancellation(
-        worker.ready.timeout(startupTimeout),
+        worker.ready,
         cancellation,
-      );
+      ).timeout(startupTimeout);
       return UserMediaCapture._(worker, label, width, height);
     } catch (error, stack) {
       try {
