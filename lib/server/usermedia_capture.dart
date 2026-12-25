@@ -85,6 +85,11 @@ class CaptureCleanupException extends StateError {
   CaptureCleanupException(super.message);
 }
 
+/// Capture was stopped before the worker became ready.
+class CaptureStartCancelled extends StateError {
+  CaptureStartCancelled() : super('Capture startup cancelled');
+}
+
 /// A running capture isolate. Encoded frames arrive on [frames].
 class UserMediaCapture implements CameraCapture {
   UserMediaCapture._(this._worker, this.deviceLabel, this.width, this.height);
@@ -102,14 +107,19 @@ class UserMediaCapture implements CameraCapture {
   final int height;
 
   /// Spawns the isolate and waits until the camera and encoder are open.
-  static Future<UserMediaCapture> start(CaptureConfig config) async {
-    final lib = config.libraryPath ?? await findUserMediaLibrary();
+  static Future<UserMediaCapture> start(
+    CaptureConfig config, {
+    Future<void>? cancellation,
+  }) async {
+    final lib = config.libraryPath ??
+        await _withCancellation(findUserMediaLibrary(), cancellation);
     return _start(
       config,
       lib,
       _captureMain,
       const Duration(seconds: 20),
       const Duration(seconds: 5),
+      cancellation,
     );
   }
 
@@ -119,12 +129,14 @@ class UserMediaCapture implements CameraCapture {
     void Function((SendPort, CaptureConfig, String?)) entrypoint, {
     Duration startupTimeout = const Duration(seconds: 2),
     Duration shutdownTimeout = const Duration(seconds: 2),
+    Future<void>? cancellation,
   }) => _start(
         config,
         config.libraryPath,
         entrypoint,
         startupTimeout,
         shutdownTimeout,
+        cancellation,
       );
 
   static Future<UserMediaCapture> _start(
@@ -133,11 +145,15 @@ class UserMediaCapture implements CameraCapture {
     void Function((SendPort, CaptureConfig, String?)) entrypoint,
     Duration startupTimeout,
     Duration shutdownTimeout,
+    Future<void>? cancellation,
   ) async {
     final worker = _CaptureWorker(shutdownTimeout);
     try {
       await worker.spawn(entrypoint, config, lib);
-      final (label, width, height) = await worker.ready.timeout(startupTimeout);
+      final (label, width, height) = await _withCancellation(
+        worker.ready.timeout(startupTimeout),
+        cancellation,
+      );
       return UserMediaCapture._(worker, label, width, height);
     } catch (error, stack) {
       try {
@@ -152,6 +168,17 @@ class UserMediaCapture implements CameraCapture {
       }
       Error.throwWithStackTrace(error, stack);
     }
+  }
+
+  static Future<T> _withCancellation<T>(
+    Future<T> operation,
+    Future<void>? cancellation,
+  ) {
+    if (cancellation == null) return operation;
+    return Future.any([
+      operation,
+      cancellation.then<T>((_) => throw CaptureStartCancelled()),
+    ]);
   }
 
   /// Asks the encoder for a keyframe as soon as possible (VP8 only).

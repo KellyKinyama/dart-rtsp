@@ -18,12 +18,16 @@ static atomic_int closes;
 static atomic_int close_started;
 static atomic_int hold_close;
 static atomic_int fail_read;
+static atomic_int hold_read;
+static atomic_int read_started;
 
 EXPORT int32_t fake_opens(void) { return atomic_load(&opens); }
 EXPORT int32_t fake_closes(void) { return atomic_load(&closes); }
 EXPORT int32_t fake_close_started(void) { return atomic_load(&close_started); }
 EXPORT void fake_hold_close(int32_t value) { atomic_store(&hold_close, value); }
 EXPORT void fake_fail_read(int32_t value) { atomic_store(&fail_read, value); }
+EXPORT int32_t fake_read_started(void) { return atomic_load(&read_started); }
+EXPORT void fake_hold_read(int32_t value) { atomic_store(&hold_read, value); }
 
 EXPORT int32_t um_camera_count(void) { return 1; }
 
@@ -57,6 +61,8 @@ EXPORT void um_camera_format(void* camera, int32_t* width, int32_t* height,
 }
 
 EXPORT int32_t um_camera_read(void* camera, uint8_t* output, int32_t size) {
+  atomic_fetch_add(&read_started, 1);
+  while (atomic_load(&hold_read)) SLEEP();
   if (!camera || atomic_load(&fail_read)) return -1;
   memset(output, 127, (size_t)size);
   return size;

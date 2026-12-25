@@ -140,6 +140,39 @@ void main() {
     },
   );
 
+  test('startup cancellation requests cleanup before the startup deadline',
+      () async {
+    final cancellation = Completer<void>();
+    final start = UserMediaCapture.startForTesting(
+      _config,
+      _slowStartup,
+      startupTimeout: const Duration(seconds: 20),
+      shutdownTimeout: const Duration(seconds: 1),
+      cancellation: cancellation.future,
+    );
+    cancellation.complete();
+    await expectLater(
+      start.timeout(const Duration(seconds: 3)),
+      throwsA(isA<CaptureStartCancelled>()),
+    );
+  });
+
+  test('cancelled startup reports unconfirmed cleanup', () async {
+    final cancellation = Completer<void>();
+    final start = UserMediaCapture.startForTesting(
+      _config,
+      _unresponsiveStartup,
+      startupTimeout: const Duration(seconds: 20),
+      shutdownTimeout: const Duration(milliseconds: 100),
+      cancellation: cancellation.future,
+    );
+    cancellation.complete();
+    await expectLater(
+      start.timeout(const Duration(seconds: 3)),
+      throwsA(isA<CaptureCleanupException>()),
+    );
+  });
+
   test('failed startup cleanup prevents later camera reuse', () async {
     final camera = UserMediaVp8Camera(
       startCapture: (config) => UserMediaCapture.startForTesting(

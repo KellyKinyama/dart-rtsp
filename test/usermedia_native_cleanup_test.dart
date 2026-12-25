@@ -3,6 +3,7 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:dart_rtsp/server/usermedia_capture.dart';
+import 'package:dart_rtsp/usermedia_vp8_source.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -28,6 +29,13 @@ void main() {
       final failRead = lib
           .lookupFunction<Void Function(Int32), void Function(int)>(
             'fake_fail_read',
+          );
+      final readStarted = lib.lookupFunction<Int32 Function(), int Function()>(
+        'fake_read_started',
+      );
+      final holdRead = lib
+          .lookupFunction<Void Function(Int32), void Function(int)>(
+            'fake_hold_read',
           );
 
       final openedBefore = opens();
@@ -85,6 +93,36 @@ void main() {
       } finally {
         failRead(0);
       }
+
+      final readsBefore = readStarted();
+      holdRead(1);
+      final camera = UserMediaVp8Camera(
+        libraryPath: path,
+        width: 320,
+        height: 240,
+      );
+      final start = expectLater(
+        camera.newSource().start(),
+        throwsA(isA<CaptureStartCancelled>()),
+      );
+      try {
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (readStarted() == readsBefore) {
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException('Native read was not called');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        final closing = camera.close();
+        holdRead(0);
+        await start;
+        await closing.timeout(const Duration(seconds: 5));
+      } finally {
+        holdRead(0);
+        await camera.close();
+      }
+      expect(opens(), openedBefore + 3);
+      expect(closes(), closedBefore + 3);
     },
     skip: path == null
         ? 'Set RTSP_TEST_FAKE_LIBRARY to the compiled fake library'

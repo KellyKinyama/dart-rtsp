@@ -29,7 +29,7 @@ class UserMediaVp8Camera {
     this.libraryPath,
     this.idleTimeout = const Duration(seconds: 5),
     Future<CameraCapture> Function(CaptureConfig)? startCapture,
-  }) : _startCapture = startCapture ?? UserMediaCapture.start;
+  }) : _startCapture = startCapture;
 
   /// Requested capture size; encoded size is cropped to multiples of 16.
   final int width;
@@ -50,7 +50,7 @@ class UserMediaVp8Camera {
   /// How long the camera stays open after the last session ends (covers the
   /// gap between a client's DESCRIBE probe and its PLAY).
   final Duration idleTimeout;
-  final Future<CameraCapture> Function(CaptureConfig) _startCapture;
+  final Future<CameraCapture> Function(CaptureConfig)? _startCapture;
 
   int _refs = 0;
   Future<CameraCapture>? _starting;
@@ -58,6 +58,7 @@ class UserMediaVp8Camera {
   StreamSubscription<CapturedFrame>? _captureErrors;
   Future<void>? _shuttingDown;
   Future<void>? _closeFuture;
+  Completer<void>? _cancelStarting;
   Object? _shutdownError;
   StackTrace? _shutdownStack;
   bool _closed = false;
@@ -78,6 +79,8 @@ class UserMediaVp8Camera {
     }
     _closed = true;
     _idle?.cancel();
+    final cancel = _cancelStarting;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
     _refs = 0;
     return _closeFuture = _shutdown();
   }
@@ -92,7 +95,7 @@ class UserMediaVp8Camera {
       if (shuttingDown != null) await shuttingDown;
       if (_closed) throw StateError('Camera is closed');
       starting = _starting ??=
-          _startCapture(
+          _beginCapture(
             CaptureConfig(
               codec: CaptureCodec.vp8,
               width: width,
@@ -133,6 +136,14 @@ class UserMediaVp8Camera {
     }
   }
 
+  Future<CameraCapture> _beginCapture(CaptureConfig config) {
+    final startCapture = _startCapture;
+    if (startCapture != null) return startCapture(config);
+    final cancellation = Completer<void>();
+    _cancelStarting = cancellation;
+    return UserMediaCapture.start(config, cancellation: cancellation.future);
+  }
+
   void _release() {
     if (_refs > 0) _refs--;
     if (_refs > 0 || _closed) return;
@@ -164,6 +175,8 @@ class UserMediaVp8Camera {
     try {
       final starting = _starting;
       if (starting != null) await starting;
+    } on CaptureStartCancelled {
+      if (!_closed) rethrow;
     } finally {
       final capture = _capture;
       final errors = _captureErrors;
