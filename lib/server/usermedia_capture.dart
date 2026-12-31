@@ -32,6 +32,8 @@ class CaptureConfig {
     this.bitrate = 2000000,
     this.keyframeInterval = 60,
     this.vp8Speed = 2,
+    this.vp8Threads = 1,
+    this.logTimings = false,
     this.libraryPath,
   });
 
@@ -50,8 +52,20 @@ class CaptureConfig {
   /// encoder picks its own GOP, ~2 s.)
   final int keyframeInterval;
 
-  /// VP8 only: `Vp8EncoderDart` speed preset (0 best … 2 fastest).
+  /// VP8 only: `Vp8EncoderDart` speed. With the pinned media_codecs this is
+  /// a preset (0 best … 2 fastest); media_codecs builds with the libvpx
+  /// real-time port take libvpx `cpu_used` instead (e.g. -6).
   final int vp8Speed;
+
+  /// VP8 only: with 2 or more, encoding runs on a dedicated isolate that
+  /// overlaps with camera reads and conversion, keeping only the newest frame
+  /// when it falls behind; the value is also passed to `Vp8EncoderDart` as
+  /// its worker-isolate count (used by encoders whose `encodeAsync` is
+  /// parallel). 1 encodes on the capture isolate alone.
+  final int vp8Threads;
+
+  /// Prints average read, colour-conversion and encode times every 10 s.
+  final bool logTimings;
 
   /// Explicit path to the usermedia_ffi shared library. When null it is
   /// located via [findUserMediaLibrary].
@@ -111,7 +125,8 @@ class UserMediaCapture implements CameraCapture {
     CaptureConfig config, {
     Future<void>? cancellation,
   }) async {
-    final lib = config.libraryPath ??
+    final lib =
+        config.libraryPath ??
         await _withCancellation(findUserMediaLibrary(), cancellation);
     return _start(
       config,
@@ -131,13 +146,13 @@ class UserMediaCapture implements CameraCapture {
     Duration shutdownTimeout = const Duration(seconds: 2),
     Future<void>? cancellation,
   }) => _start(
-        config,
-        config.libraryPath,
-        entrypoint,
-        startupTimeout,
-        shutdownTimeout,
-        cancellation,
-      );
+    config,
+    config.libraryPath,
+    entrypoint,
+    startupTimeout,
+    shutdownTimeout,
+    cancellation,
+  );
 
   static Future<UserMediaCapture> _start(
     CaptureConfig config,
@@ -304,14 +319,16 @@ Future<String?> findUserMediaLibrary() async {
   final name = Platform.isWindows
       ? 'usermedia_ffi.dll'
       : Platform.isMacOS
-          ? 'libusermedia_ffi.dylib'
-          : 'libusermedia_ffi.so';
-  final libDir =
-      await Isolate.resolvePackageUri(Uri.parse('package:dart_usermedia/'));
+      ? 'libusermedia_ffi.dylib'
+      : 'libusermedia_ffi.so';
+  final libDir = await Isolate.resolvePackageUri(
+    Uri.parse('package:dart_usermedia/'),
+  );
   if (libDir == null) return null;
   for (final sub in const ['', 'Release/', 'Debug/']) {
     final f = File.fromUri(
-        libDir.resolve('../native/usermedia_ffi/build/$sub$name'));
+      libDir.resolve('../native/usermedia_ffi/build/$sub$name'),
+    );
     if (f.existsSync()) return f.path;
   }
   return null;
@@ -337,10 +354,10 @@ void _captureMain((SendPort, CaptureConfig, String?) args) {
   um.VideoTrack? track;
   _Encoder? encoder;
 
-  void shutdown({bool confirm = true}) {
+  Future<void> shutdown({bool confirm = true}) async {
     try {
       try {
-        encoder?.close();
+        await encoder?.closeAsync();
       } finally {
         track?.close();
       }
@@ -361,58 +378,103 @@ void _captureMain((SendPort, CaptureConfig, String?) args) {
         .map((d) => d.label)
         .firstWhere((_) => true, orElse: () => 'camera');
     track = um
-        .getUserMedia(um.MediaStreamConstraints(video: (c) {
-          c.video.width = um.IntIdeal(cfg.width);
-          c.video.height = um.IntIdeal(cfg.height);
-        }))
+        .getUserMedia(
+          um.MediaStreamConstraints(
+            video: (c) {
+              c.video.width = um.IntIdeal(cfg.width);
+              c.video.height = um.IntIdeal(cfg.height);
+            },
+          ),
+        )
         .videoTracks
         .single;
     final reader = track.newReader();
     final clock = Stopwatch()..start();
-    void loop() {
-      if (!running) {
-        shutdown(confirm: cleanupConfirmed);
-        return;
-      }
-      try {
-        final (frame, release) = reader.read();
+    final timing = Stopwatch();
+    var readUs = 0, encodeUs = 0, timedFrames = 0;
+    var lastReport = 0;
+    Future<void> loop() async {
+      while (running) {
         try {
-          if (encoder == null) {
-            if (frame.format != um.FrameFormat.rgb32 &&
-                frame.format != um.FrameFormat.bgra) {
-              throw StateError('unsupported camera format ${frame.format}');
+          timing
+            ..reset()
+            ..start();
+          final (frame, release) = reader.read();
+          readUs += timing.elapsedMicroseconds;
+          try {
+            if (encoder == null) {
+              if (frame.format != um.FrameFormat.rgb32 &&
+                  frame.format != um.FrameFormat.bgra) {
+                throw StateError('unsupported camera format ${frame.format}');
+              }
+              final e = _Encoder.create(cfg, frame.width, frame.height, out);
+              encoder = e;
+              out.send(('ready', label, e.width, e.height));
             }
-            final e = _Encoder.create(cfg, frame.width, frame.height);
-            encoder = e;
-            out.send(('ready', label, e.width, e.height));
+            final key = forceKey;
+            forceKey = false;
+            final started = timing.elapsedMicroseconds;
+            final current = encoder!;
+            if (current is _PipelinedVp8Encoder) {
+              // The encoder isolate posts frames to `out` itself.
+              current.submit(frame, clock.elapsedMicroseconds, forceKey: key);
+              encodeUs += timing.elapsedMicroseconds - started;
+              timedFrames++;
+              // Reading blocks; yield so encoder replies can be handled.
+              await Future<void>.delayed(Duration.zero);
+            } else {
+              final (data, isKey) = await current.encodeAsync(
+                frame,
+                forceKey: key,
+              );
+              encodeUs += timing.elapsedMicroseconds - started;
+              timedFrames++;
+              if (data.isNotEmpty) {
+                out.send((
+                  'frame',
+                  TransferableTypedData.fromList([data]),
+                  clock.elapsedMicroseconds,
+                  isKey,
+                ));
+              }
+            }
+          } finally {
+            release();
           }
-          final key = forceKey;
-          forceKey = false;
-          final (data, isKey) = encoder!.encode(frame, forceKey: key);
-          if (data.isNotEmpty) {
-            out.send((
-              'frame',
-              TransferableTypedData.fromList([data]),
-              clock.elapsedMicroseconds,
-              isKey,
-            ));
+          if (cfg.logTimings &&
+              clock.elapsedMilliseconds - lastReport >= 10000 &&
+              timedFrames > 0) {
+            final seconds = (clock.elapsedMilliseconds - lastReport) / 1000;
+            final current = encoder!;
+            final pipeline = current is _PipelinedVp8Encoder
+                ? ', ${current.takeStats(seconds)} (pipelined)'
+                : '';
+            print(
+              'capture: ${(timedFrames / seconds).toStringAsFixed(1)} fps, '
+              'read ${readUs ~/ timedFrames ~/ 1000} ms, '
+              'convert ${current.convertUs ~/ timedFrames ~/ 1000} ms, '
+              'convert+encode ${encodeUs ~/ timedFrames ~/ 1000} ms '
+              '(${cfg.vp8Threads} thread(s))$pipeline',
+            );
+            lastReport = clock.elapsedMilliseconds;
+            readUs = encodeUs = timedFrames = 0;
+            current.convertUs = 0;
           }
-        } finally {
-          release();
+        } catch (e) {
+          if (e is um.MediaCleanupException) cleanupConfirmed = false;
+          out.send(('fatal', '$e'));
+          running = false;
         }
-      } catch (e) {
-        if (e is um.MediaCleanupException) cleanupConfirmed = false;
-        out.send(('fatal', '$e'));
-        running = false;
+        // Yield so 'stop' / 'keyframe' messages are handled between frames.
+        await Future<void>.delayed(Duration.zero);
       }
-      // Yield so 'stop' / 'keyframe' messages are handled between frames.
-      Future(loop);
+      await shutdown(confirm: cleanupConfirmed);
     }
 
-    loop();
+    unawaited(loop());
   } catch (e) {
     out.send(('fatal', '$e'));
-    shutdown(confirm: e is! um.MediaCleanupException);
+    unawaited(shutdown(confirm: e is! um.MediaCleanupException));
   }
 }
 
@@ -420,20 +482,43 @@ void _captureMain((SendPort, CaptureConfig, String?) args) {
 abstract class _Encoder {
   int get width;
   int get height;
+
+  /// Microseconds spent converting camera frames, for [CaptureConfig.logTimings].
+  int convertUs = 0;
   (Uint8List, bool) encode(um.VideoFrame frame, {required bool forceKey});
+
+  /// As [encode]; may use worker isolates. The frame is consumed before the
+  /// first suspension, so it can be released once the future completes.
+  Future<(Uint8List, bool)> encodeAsync(
+    um.VideoFrame frame, {
+    required bool forceKey,
+  }) async => encode(frame, forceKey: forceKey);
   void close();
 
-  static _Encoder create(CaptureConfig cfg, int w, int h) =>
+  /// As [close], waiting for helper isolates to stop.
+  Future<void> closeAsync() async => close();
+
+  static _Encoder create(CaptureConfig cfg, int w, int h, SendPort out) =>
       switch (cfg.codec) {
         CaptureCodec.h264 => _H264Encoder(cfg, w, h),
+        CaptureCodec.vp8 when cfg.vp8Threads >= 2 => _PipelinedVp8Encoder(
+          cfg,
+          w,
+          h,
+          out,
+        ),
         CaptureCodec.vp8 => _Vp8Encoder(cfg, w, h),
       };
 }
 
-class _H264Encoder implements _Encoder {
+class _H264Encoder extends _Encoder {
   _H264Encoder(CaptureConfig cfg, this.width, this.height)
-      : _enc = um.H264Encoder(
-            width: width, height: height, fps: cfg.fps, bitrate: cfg.bitrate);
+    : _enc = um.H264Encoder(
+        width: width,
+        height: height,
+        fps: cfg.fps,
+        bitrate: cfg.bitrate,
+      );
 
   @override
   final int width;
@@ -449,18 +534,20 @@ class _H264Encoder implements _Encoder {
   void close() => _enc.close();
 }
 
-class _Vp8Encoder implements _Encoder {
+class _Vp8Encoder extends _Encoder {
   _Vp8Encoder(CaptureConfig cfg, int w, int h)
-      : width = w & ~15,
-        height = h & ~15,
-        _enc = mc.Vp8EncoderDart(
-          width: w & ~15,
-          height: h & ~15,
-          fps: cfg.fps,
-          bitrate: cfg.bitrate,
-          keyframeInterval: cfg.keyframeInterval,
-          speed: cfg.vp8Speed,
-        ) {
+    : width = w & ~15,
+      height = h & ~15,
+      _threads = cfg.vp8Threads,
+      _enc = mc.Vp8EncoderDart(
+        width: w & ~15,
+        height: h & ~15,
+        fps: cfg.fps,
+        bitrate: cfg.bitrate,
+        keyframeInterval: cfg.keyframeInterval,
+        speed: cfg.vp8Speed,
+        threads: cfg.vp8Threads,
+      ) {
     if (width == 0 || height == 0) {
       throw StateError('capture ${w}x$h is smaller than 16x16');
     }
@@ -472,17 +559,229 @@ class _Vp8Encoder implements _Encoder {
   @override
   final int height;
   final mc.Vp8EncoderDart _enc;
+  final int _threads;
   late final Uint8List _i420;
 
   @override
   (Uint8List, bool) encode(um.VideoFrame frame, {required bool forceKey}) {
-    _bgrxToI420(frame.data, frame.width, _i420, width, height);
+    _convert(frame);
     final e = _enc.encode(_i420, forceKeyframe: forceKey);
     return (e.data, e.keyframe);
   }
 
   @override
+  Future<(Uint8List, bool)> encodeAsync(
+    um.VideoFrame frame, {
+    required bool forceKey,
+  }) async {
+    if (_threads < 2) return encode(frame, forceKey: forceKey);
+    _convert(frame);
+    final e = await _enc.encodeAsync(_i420, forceKeyframe: forceKey);
+    return (e.data, e.keyframe);
+  }
+
+  final _convertClock = Stopwatch();
+
+  void _convert(um.VideoFrame frame) {
+    _convertClock
+      ..reset()
+      ..start();
+    _bgrxToI420(frame.data, frame.width, _i420, width, height);
+    convertUs += _convertClock.elapsedMicroseconds;
+  }
+
+  @override
   void close() => _enc.close();
+}
+
+/// VP8 encoding on a dedicated isolate, so reading and converting the next
+/// camera frame overlaps with encoding the current one. Every converted frame
+/// is handed to the encoder isolate, which always encodes the newest frame it
+/// has and drops older ones to bound latency. The capture isolate blocks in
+/// the camera read, so the drop decision must live on the encoder side.
+/// Encoded frames go straight from the encoder isolate to the consumer.
+class _PipelinedVp8Encoder extends _Encoder {
+  _PipelinedVp8Encoder(CaptureConfig cfg, int w, int h, SendPort out)
+    : width = w & ~15,
+      height = h & ~15 {
+    if (width == 0 || height == 0) {
+      throw StateError('capture ${w}x$h is smaller than 16x16');
+    }
+    _replies.listen(_onReply);
+    _spawn = Isolate.spawn(
+      _vp8EncoderMain,
+      (_replies.sendPort, out, cfg, width, height),
+      onError: out,
+      errorsAreFatal: true,
+    ).then((isolate) => _isolate = isolate);
+  }
+
+  @override
+  final int width;
+  @override
+  final int height;
+  final _replies = ReceivePort();
+  late final Future<Isolate> _spawn;
+  Isolate? _isolate;
+  SendPort? _encoder;
+  // Holds the newest frame until the encoder isolate is ready.
+  (TransferableTypedData, int, bool)? _early;
+  final _closed = Completer<void>();
+  final _convertClock = Stopwatch();
+  int _encoded = 0;
+  int _encodeUs = 0;
+  int _skipped = 0;
+
+  /// Encoder-side rate, time per frame and drops since the last call.
+  String takeStats(double seconds) {
+    final perFrame = _encoded == 0 ? 0 : _encodeUs ~/ _encoded ~/ 1000;
+    final stats =
+        'encoded ${(_encoded / seconds).toStringAsFixed(1)} fps '
+        '($perFrame ms each), skipped $_skipped';
+    _encoded = _encodeUs = _skipped = 0;
+    return stats;
+  }
+
+  void submit(um.VideoFrame frame, int ptsUs, {required bool forceKey}) {
+    _convertClock
+      ..reset()
+      ..start();
+    final i420 = Uint8List(mc.I420Frame.sizeFor(width, height));
+    _bgrxToI420(frame.data, frame.width, i420, width, height);
+    convertUs += _convertClock.elapsedMicroseconds;
+    final message = (TransferableTypedData.fromList([i420]), ptsUs, forceKey);
+    final encoder = _encoder;
+    if (encoder != null) {
+      encoder.send(message);
+      return;
+    }
+    final early = _early;
+    if (early == null) {
+      _early = message;
+    } else {
+      _skipped++;
+      _early = (message.$1, ptsUs, forceKey || early.$3);
+    }
+  }
+
+  void _onReply(Object? message) {
+    switch (message) {
+      case SendPort port:
+        _encoder = port;
+        final early = _early;
+        _early = null;
+        if (early != null) port.send(early);
+      case ('done', int us):
+        _encoded++;
+        _encodeUs += us;
+      case 'skip':
+        _skipped++;
+      case 'closed':
+        if (!_closed.isCompleted) _closed.complete();
+    }
+  }
+
+  @override
+  (Uint8List, bool) encode(um.VideoFrame frame, {required bool forceKey}) =>
+      throw UnsupportedError('Use submit() for pipelined encoding');
+
+  @override
+  void close() => unawaited(closeAsync());
+
+  @override
+  Future<void> closeAsync() async {
+    try {
+      final isolate = await _spawn.timeout(const Duration(seconds: 5));
+      final encoder = _encoder;
+      if (encoder != null) {
+        // Lets the encoder stop its worker isolates before it exits.
+        encoder.send('close');
+        await _closed.future.timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {},
+        );
+      }
+      isolate.kill(priority: Isolate.immediate);
+    } on Object {
+      _isolate?.kill(priority: Isolate.immediate);
+    } finally {
+      _replies.close();
+    }
+  }
+}
+
+void _vp8EncoderMain((SendPort, SendPort, CaptureConfig, int, int) args) {
+  final (capture, out, cfg, width, height) = args;
+  final port = ReceivePort();
+  final encoder = mc.Vp8EncoderDart(
+    width: width,
+    height: height,
+    fps: cfg.fps,
+    bitrate: cfg.bitrate,
+    keyframeInterval: cfg.keyframeInterval,
+    speed: cfg.vp8Speed,
+    threads: cfg.vp8Threads,
+  );
+  capture.send(port.sendPort);
+  (TransferableTypedData, int, bool)? latest;
+  var draining = false;
+  var closing = false;
+
+  void finish() {
+    encoder.close();
+    port.close();
+    capture.send('closed');
+  }
+
+  Future<void> drain() async {
+    draining = true;
+    while (!closing) {
+      // Frames that arrived during the last encode are queued as messages;
+      // yield so they are received and only the newest one is encoded.
+      await Future<void>.delayed(Duration.zero);
+      final next = latest;
+      if (next == null || closing) break;
+      latest = null;
+      final (data, ptsUs, forceKey) = next;
+      final clock = Stopwatch()..start();
+      try {
+        final frame = await encoder.encodeAsync(
+          data.materialize().asUint8List(),
+          forceKeyframe: forceKey,
+        );
+        if (frame.data.isNotEmpty) {
+          out.send((
+            'frame',
+            TransferableTypedData.fromList([frame.data]),
+            ptsUs,
+            frame.keyframe,
+          ));
+        }
+      } catch (error) {
+        out.send(('fatal', 'VP8 encoder: $error'));
+      }
+      capture.send(('done', clock.elapsedMicroseconds));
+    }
+    draining = false;
+    if (closing) finish();
+  }
+
+  port.listen((message) {
+    switch (message) {
+      case (TransferableTypedData data, int ptsUs, bool forceKey):
+        final previous = latest;
+        if (previous != null) {
+          capture.send('skip');
+          // A dropped frame's keyframe request carries over.
+          forceKey = forceKey || previous.$3;
+        }
+        latest = (data, ptsUs, forceKey);
+        if (!draining && !closing) unawaited(drain());
+      case 'close':
+        closing = true;
+        if (!draining) finish();
+    }
+  });
 }
 
 /// BGRX (RGB32) → packed I420 (BT.601 limited range), cropping the source

@@ -26,6 +26,8 @@ class UserMediaVp8Camera {
     this.bitrate = 1000000,
     this.keyframeInterval = 60,
     this.speed = 2,
+    this.threads = 1,
+    this.logTimings = false,
     this.libraryPath,
     this.idleTimeout = const Duration(seconds: 5),
     Future<CameraCapture> Function(CaptureConfig)? startCapture,
@@ -40,9 +42,15 @@ class UserMediaVp8Camera {
   final int bitrate;
   final int keyframeInterval;
 
-  /// `Vp8EncoderDart` speed preset: 0 best compression … 2 fastest (live
-  /// 640x480 needs 1–2; see media_codecs' Vp8EncoderDart docs).
+  /// `Vp8EncoderDart` speed (see [CaptureConfig.vp8Speed]): a 0–2 preset
+  /// with the pinned media_codecs, libvpx `cpu_used` with the real-time port.
   final int speed;
+
+  /// Cores for the pure-Dart VP8 encoder (see [CaptureConfig.vp8Threads]).
+  final int threads;
+
+  /// Prints average capture and encode times every 10 s.
+  final bool logTimings;
 
   /// Explicit usermedia_ffi path; see [CaptureConfig.libraryPath].
   final String? libraryPath;
@@ -104,6 +112,8 @@ class UserMediaVp8Camera {
               bitrate: bitrate,
               keyframeInterval: keyframeInterval,
               vp8Speed: speed,
+              vp8Threads: threads,
+              logTimings: logTimings,
               libraryPath: libraryPath,
             ),
           ).then((c) {
