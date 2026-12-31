@@ -31,7 +31,7 @@ class CaptureConfig {
     this.fps = 30,
     this.bitrate = 2000000,
     this.keyframeInterval = 60,
-    this.vp8Speed = 2,
+    this.vp8Speed = -6,
     this.vp8Threads = 1,
     this.logTimings = false,
     this.libraryPath,
@@ -52,9 +52,8 @@ class CaptureConfig {
   /// encoder picks its own GOP, ~2 s.)
   final int keyframeInterval;
 
-  /// VP8 only: `Vp8EncoderDart` speed. With the pinned media_codecs this is
-  /// a preset (0 best … 2 fastest); media_codecs builds with the libvpx
-  /// real-time port take libvpx `cpu_used` instead (e.g. -6).
+  /// VP8 only: `Vp8EncoderDart` speed as libvpx `cpu_used` (-6 suits live
+  /// 640x480 on phones; more negative is faster).
   final int vp8Speed;
 
   /// VP8 only: with 2 or more, encoding runs on a dedicated isolate that

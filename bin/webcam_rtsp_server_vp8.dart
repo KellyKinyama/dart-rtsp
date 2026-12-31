@@ -6,7 +6,7 @@
 // Usage:
 //   dart run bin/webcam_rtsp_server_vp8.dart [--bind 127.0.0.1] [--port 8554]
 //       [--width 640] [--height 480] [--fps 30] [--bitrate 1000000]
-//       [--speed 2]
+//       [--speed -6]
 //   -> rtsp://127.0.0.1:8554/live.sdp   (TCP-interleaved only)
 //
 // View it in a browser via WebRTC with:
@@ -30,7 +30,7 @@ Future<int> main(List<String> args) async {
     'height': '480',
     'fps': '30',
     'bitrate': '1000000',
-    'speed': '2',
+    'speed': '-6',
     'usermedia-lib': '',
   };
   for (var i = 0; i < args.length; i++) {
@@ -43,7 +43,7 @@ Future<int> main(List<String> args) async {
         i + 1 >= args.length) {
       stdout.writeln('Usage: webcam_rtsp_server_vp8 [--bind A] [--port N] '
           '[--width W] [--height H] [--fps F] [--bitrate BPS] '
-          '[--speed 0|1|2] [--usermedia-lib PATH]');
+          '[--speed <libvpx cpu_used, e.g. -6>] [--usermedia-lib PATH]');
       return a == '-h' || a == '--help' ? 0 : 64;
     }
     opts[key] = args[++i];

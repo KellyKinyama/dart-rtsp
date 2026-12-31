@@ -25,7 +25,7 @@ class UserMediaVp8Camera {
     this.fps = 30,
     this.bitrate = 1000000,
     this.keyframeInterval = 60,
-    this.speed = 2,
+    this.speed = -6,
     this.threads = 1,
     this.logTimings = false,
     this.libraryPath,
@@ -42,8 +42,8 @@ class UserMediaVp8Camera {
   final int bitrate;
   final int keyframeInterval;
 
-  /// `Vp8EncoderDart` speed (see [CaptureConfig.vp8Speed]): a 0–2 preset
-  /// with the pinned media_codecs, libvpx `cpu_used` with the real-time port.
+  /// `Vp8EncoderDart` speed as libvpx `cpu_used` (see
+  /// [CaptureConfig.vp8Speed]).
   final int speed;
 
   /// Cores for the pure-Dart VP8 encoder (see [CaptureConfig.vp8Threads]).

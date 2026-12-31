@@ -22,7 +22,7 @@ dependencies:
   media_codecs:
     git:
       url: https://github.com/kellykinyama12-maker/media-codecs.git
-      ref: 409a73a8195f7583aedda2dbda946e8aa4fe64c0
+      ref: 51eab4db2cf0a17afdeb71f442d4e0d0a632db86
   # path: ^1.8.0
 
 dev_dependencies:
